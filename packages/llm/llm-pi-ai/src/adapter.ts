@@ -40,10 +40,12 @@ import type {
 import {
   attributionHeaders,
   contentHasImage,
+  freezeMessage,
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
   GenerateOptions,
   ImageAttachmentAccess,
@@ -51,6 +53,7 @@ import type {
   LlmProviderInfo,
   LlmResolvedModelInfo,
   PreparedAdapterCall,
+  RequestMessage,
   ReasoningEffortId as ReasoningEffortIdType,
   ResolvedRetryPolicy,
   StreamChunk,
@@ -265,6 +268,26 @@ function requestHeaders(
   }
 }
 
+/** Remove adapter-private assistant replay data while preserving its provider and model. */
+function stripNativeReplay(message: RequestMessage): RequestMessage {
+  if (message.role !== 'assistant') return message
+  const source = message.source
+  if (source.replayState === undefined) return message
+  return freezeMessage({
+    ...message,
+    source: { kind: 'model', provider: source.provider, model: source.model },
+  })
+}
+
+/** Apply the provider's native-replay policy to a request before pi-ai conversion. */
+function requestForProfile(options: GenerateOptions, profile: ResolvedPiAiProviderProfile): GenerateOptions {
+  if (profile.nativeReplay !== false) return options
+  const messages = options.messages.map(stripNativeReplay)
+  if (messages.every((message, index) => message === options.messages[index])) return options
+  const stripped = { ...options, messages }
+  return Object.isFrozen(options) ? deepFreeze(stripped) : stripped
+}
+
 /**
  * pi-ai-backed multi-provider adapter. Each operation reads the current
  * profiles, so a configuration change reaches the next request without a
@@ -444,9 +467,10 @@ export class PiAiAdapter extends LlmAdapter {
       const onReplayDegrade = (reason: string): void => {
         this.config.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
       }
+      const projectedRequest = requestForProfile(request, profile)
       const context = attachments === undefined
-        ? toPiContext(request, undefined, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
-        : await toPiContext({ ...request, signal: watchdog.signal }, {
+        ? toPiContext(projectedRequest, undefined, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
+        : await toPiContext({ ...projectedRequest, signal: watchdog.signal }, {
           attachments,
           resolveImageAccess: ref => this.config.resolveImageAccess?.(attachments, ref),
           maxRequestImageBytes: profile.maxRequestImageBytes,
